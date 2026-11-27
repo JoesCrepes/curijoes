@@ -59,12 +59,15 @@ availabilityRouter.post('/', async (req, res, next) => {
       return res.status(400).json({ error: 'No linked libraries yet -- link one from Settings first.' })
     }
 
-    const authorNames = book.authors.map((a) => a.name).join(' ')
+    // Pass every name and ISBN we know so the matcher can tell the right
+    // record from a translation or an unrelated title (see libby/matching.ts).
+    const authors = book.authors.map((a) => a.name)
+    const isbns = book.editions.flatMap((e) => [e.isbn_13, e.isbn_10]).filter((i): i is string => Boolean(i))
 
     const results = []
     for (const library of libraries) {
       try {
-        const result = await checkAvailability(library.library_key, { title: book.title, author: authorNames || null }, format)
+        const result = await checkAvailability(library.library_key, { title: book.title, authors, isbns }, format)
         insertCheck.run({
           book_id: bookId,
           edition_format: format,

@@ -27,6 +27,7 @@
 
 const SENTRY_BASE = 'https://sentry-read.svc.overdrive.com'
 const THUNDER_BASE = 'https://thunder.api.overdrive.com/v2'
+const THUNDER_TIMEOUT_MS = 10_000
 
 const USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 11_1) AppleWebKit/537.36 (KHTML, like Gecko) Libby/BookTracker'
 
@@ -81,6 +82,7 @@ async function thunderFetch<T>(path: string, params: Record<string, string | num
   }
   const res = await fetch(url, {
     headers: { accept: 'application/json', 'user-agent': USER_AGENT },
+    signal: AbortSignal.timeout(THUNDER_TIMEOUT_MS),
   })
   const json = await parseJsonResponse(res, `GET ${path}`)
   if (!res.ok) {
@@ -144,21 +146,34 @@ export async function syncLibraries(identityToken: string): Promise<LinkedLibrar
 export interface ThunderFormat {
   id: string
   name?: string
+  isbn?: string
+  identifiers?: { type: string; value: string }[]
 }
 
+// Field names checked against a live response from
+// /v2/libraries/dclibrary/media (Nov 2026). Everything is optional because
+// the endpoint is undocumented and fields come and go by title.
 export interface ThunderMediaItem {
   id: string
   title: string
+  sortTitle?: string
   subtitle?: string
+  firstCreatorName?: string
   creators?: { name: string; role?: string }[]
+  languages?: { id: string; name?: string }[]
+  type?: { id: string; name?: string }
   covers?: { cover150Wide?: { href: string } }
   formats?: ThunderFormat[]
   isOwned?: boolean
   isAvailable?: boolean
+  isHoldable?: boolean
   ownedCopies?: number
   availableCopies?: number
   holdsCount?: number
+  holdsRatio?: number
   estimatedWaitDays?: number | null
+  luckyDayAvailableCopies?: number
+  luckyDayOwnedCopies?: number
 }
 
 /** Search one library's catalog. Best-effort endpoint -- see module docstring. */
@@ -167,7 +182,7 @@ export async function searchMedia(
   query: string,
   opts: { format?: string; perPage?: number } = {},
 ): Promise<ThunderMediaItem[]> {
-  const data = await thunderFetch<{ items?: ThunderMediaItem[] }>(`/libraries/${libraryKey}/media`, {
+  const data = await thunderFetch<{ items?: ThunderMediaItem[] }>(`/libraries/${encodeURIComponent(libraryKey)}/media`, {
     query,
     format: opts.format,
     perPage: opts.perPage ?? 10,

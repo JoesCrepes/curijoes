@@ -81,6 +81,88 @@ Settings page. This clones your Libby device identity -- no password is
 needed here, and it inherits whatever library cards are already linked in
 your Libby account.
 
+## MCP connector: your TBR at the library
+
+`server/api/mcp.ts` puts the tracker behind MCP so Claude can answer "what on
+my to-read list can I borrow right now?" It is the same shape as Courtside's
+`/mcp`: stateless Streamable HTTP, one JSON-RPC message per POST, no
+sessions, hand-rolled (no SDK) in `server/src/mcp/server.ts`. It deploys
+with the Vercel POC below, as `POST /api/mcp`.
+
+Everything is read-only: it reads your Hardcover Want to Read shelf and
+OverDrive's public catalog. Nothing can place a hold, borrow or change
+either account.
+
+| Tool | |
+|---|---|
+| `check_want_to_read` | Reads your Want to Read shelf (newest first) and checks each book as an ebook and audiobook. Returns `available_now`, `short_wait` (soonest first), `long_wait`, `not_owned` and `errors`, each book with copies, holds, OverDrive's wait estimate and a link to the title page. `offset`/`limit` page through big shelves. |
+| `check_book` | One title (plus author and/or ISBN) at the library. |
+| `get_want_to_read` | Just the shelf, no library lookups. |
+
+All three take `library` (default `LIBRARY_KEY`, else `dclibrary`),
+`formats` (`ebook`, `audiobook`), `short_wait_days` (default 21) and
+`languages` (default `["en"]`).
+
+**Matching** (`server/src/libby/matching.ts`). OverDrive's search is fuzzy:
+"project hail mary weir" as an audiobook at DCPL returns the Spanish
+*Proyecto Hail Mary* and an unrelated thriller, because DCPL doesn't own the
+English audiobook. The old matcher took the first hit and called it
+available. Now a record counts only if one of its ISBNs matches the book's
+Hardcover editions, or its title, author surname and language all match;
+otherwise the book is `not_owned` and the near-misses are listed under
+`not_matched` with the reason. The local app's availability route uses the
+same matcher. "Available" goes by OverDrive's `isAvailable` (or a Lucky Day
+copy), not `estimatedWaitDays`, which OverDrive fills in even for titles on
+the shelf.
+
+### Deploy and connect
+
+1. **Hardcover token.** On hardcover.app, Settings -> Hardcover API -> New
+   API Key. Give it only `read:me:content`, `read:library` and
+   `read:catalog` (it then can't change your account), and an expiration
+   you'll remember to renew.
+2. **Vercel project.** Root Directory `projects/book-tracker/server`
+   (see "Vercel POC" below). Environment variables:
+   - `HARDCOVER_API_TOKEN`: the token from step 1.
+   - `BOOKS_MCP_API_KEY`: a long random string (command in
+     `server/.env.example`). Without it the endpoint refuses everything.
+   - `LIBRARY_KEY` (optional): defaults to `dclibrary`.
+3. **Connect Claude.** Add a custom connector with URL
+   `https://<deployment>/api/mcp` and the header
+   `Authorization: Bearer <BOOKS_MCP_API_KEY>`. If the connector form only
+   takes a URL, use `https://<deployment>/api/mcp?key=<BOOKS_MCP_API_KEY>`;
+   that works, but the key then sits in the URL (and Vercel's request
+   logs), so prefer the header.
+
+Check it with curl before connecting:
+
+```bash
+curl -s https://<deployment>/api/mcp \
+  -H "Authorization: Bearer $BOOKS_MCP_API_KEY" -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"check_book","arguments":{"title":"Project Hail Mary","author":"Andy Weir"}}}'
+```
+
+### Limits
+
+- **Hardcover:** each call to `check_want_to_read` costs one request for
+  your user id plus one per 100 shelf books, against 60 a minute and 5,000
+  a day on the free plan. Tokens expire on the date you set.
+- **OverDrive:** one or two searches per book per format, four at a time.
+  A 100-book shelf is roughly 200 to 400 searches and should finish within
+  the function's 120-second limit (`server/vercel.json`); page with
+  `offset`/`limit` if it doesn't. The endpoint is unofficial and can change
+  without notice; failures land in `errors` rather than being reported as
+  not owned.
+
+### Tests
+
+```bash
+cd server && npm test
+```
+
+Offline, against hand-written OverDrive and Hardcover responses shaped
+like live ones (`server/test/fixtures.ts`).
+
 ## Vercel POC
 
 A stateless variant lives at `server/api` (+ a plain-HTML test page at
@@ -113,9 +195,12 @@ sitting on the server. Two things worth knowing before using it:
   or attempt the Libby link flow. Fine for a short-lived personal check,
   not something to leave linked from anywhere public long-term.
 - The availability endpoint takes a `libraryKey` directly (e.g. `dclibrary`
-  for DC Public Library, guessed from their `dclibrary.overdrive.com` URL
-  and pre-filled in the test page -- verify it's actually right once
-  deployed, since it's unconfirmed).
+  for DC Public Library, confirmed against DCPL's Libby page and a live
+  catalog search in Nov 2026, and pre-filled in the test page).
+- `api/mcp.ts` is the only endpoint with a key. If you keep this project
+  deployed for the MCP connector, the other POC endpoints stay open too
+  (anyone with the URL can run Hardcover searches on your token), so add
+  the same key check to them or delete them before leaving it up.
 
 ## Caveats
 
@@ -145,7 +230,9 @@ book-tracker/
 │   └── src/
 │       ├── db/              # schema.sql, connection, query helpers
 │       ├── hardcover/       # GraphQL client + local sync
-│       ├── libby/           # unofficial OverDrive client + availability
+│       ├── libby/           # unofficial OverDrive client, matching, availability
+│       ├── mcp/             # MCP tools + JSON-RPC (served by api/mcp.ts)
+│       ├── tbr/             # check a whole to-read list and group it
 │       ├── routes/          # REST endpoints
 │       └── lib/crypto.ts    # at-rest encryption for the Libby token
 └── web/                     # React + Vite frontend

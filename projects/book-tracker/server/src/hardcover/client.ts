@@ -1,5 +1,5 @@
 import { config } from '../config.js'
-import { BOOKS_BY_IDS_QUERY, BOOK_BY_ID_QUERY, SEARCH_BOOKS_QUERY } from './queries.js'
+import { BOOKS_BY_IDS_QUERY, BOOK_BY_ID_QUERY, ME_QUERY, SEARCH_BOOKS_QUERY, USER_BOOKS_BY_STATUS_QUERY } from './queries.js'
 import type { HardcoverBook } from './types.js'
 
 const ENDPOINT = 'https://api.hardcover.app/v1/graphql'
@@ -25,6 +25,8 @@ async function hardcoverRequest<T>(query: string, variables?: Record<string, unk
     method: 'POST',
     headers: {
       'content-type': 'application/json',
+      // Hardcover asks scripts to describe themselves in the user agent.
+      'user-agent': 'curijoes-book-tracker (personal TBR availability check)',
       authorization,
     },
     body: JSON.stringify({ query, variables }),
@@ -69,4 +71,72 @@ export async function getBooksByIds(ids: number[]): Promise<HardcoverBook[]> {
 export async function getBookById(id: number): Promise<HardcoverBook | null> {
   const data = await hardcoverRequest<{ books_by_pk: HardcoverBook | null }>(BOOK_BY_ID_QUERY, { id })
   return data.books_by_pk
+}
+
+export const WANT_TO_READ_STATUS = 1
+
+export interface WantToReadBook {
+  hardcoverId: number
+  title: string
+  subtitle: string | null
+  authors: string[]
+  /** Every ISBN across the book's editions, any format. */
+  isbns: string[]
+  dateAdded: string | null
+}
+
+interface UserBookRow {
+  id: number
+  date_added: string | null
+  book: {
+    id: number
+    title: string
+    subtitle: string | null
+    contributions: { author: { name: string } | null }[] | null
+    editions: { isbn_10: string | null; isbn_13: string | null }[] | null
+  } | null
+}
+
+export async function getMyUserId(): Promise<number> {
+  const data = await hardcoverRequest<{ me: { id: number }[] | { id: number } | null }>(ME_QUERY)
+  const me = Array.isArray(data.me) ? data.me[0] : data.me
+  if (!me) throw new HardcoverError('Hardcover returned no user for this token')
+  return me.id
+}
+
+/**
+ * The token owner's Want to Read shelf, newest first. Pages through
+ * user_books 100 at a time (one rate-limited request each) up to `max`.
+ */
+export async function getWantToRead(opts: { max?: number; userId?: number } = {}): Promise<WantToReadBook[]> {
+  const max = opts.max ?? 500
+  const pageSize = Math.min(100, max)
+  const userId = opts.userId ?? (await getMyUserId())
+  const out: WantToReadBook[] = []
+  for (let offset = 0; offset < max; offset += pageSize) {
+    const data = await hardcoverRequest<{ user_books: UserBookRow[] }>(USER_BOOKS_BY_STATUS_QUERY, {
+      userId,
+      statusId: WANT_TO_READ_STATUS,
+      limit: Math.min(pageSize, max - offset),
+      offset,
+    })
+    for (const row of data.user_books) {
+      if (!row.book) continue
+      const isbns = new Set<string>()
+      for (const e of row.book.editions ?? []) {
+        if (e.isbn_13) isbns.add(e.isbn_13)
+        if (e.isbn_10) isbns.add(e.isbn_10)
+      }
+      out.push({
+        hardcoverId: row.book.id,
+        title: row.book.title,
+        subtitle: row.book.subtitle,
+        authors: (row.book.contributions ?? []).map((c) => c.author?.name).filter((n): n is string => Boolean(n)),
+        isbns: [...isbns],
+        dateAdded: row.date_added,
+      })
+    }
+    if (data.user_books.length < pageSize) break
+  }
+  return out
 }
