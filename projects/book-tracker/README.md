@@ -89,17 +89,22 @@ my to-read list can I borrow right now?" It is the same shape as Courtside's
 sessions, hand-rolled (no SDK) in `server/src/mcp/server.ts`. It deploys
 with the Vercel POC below, as `POST /api/mcp`.
 
-Everything is read-only: it reads your Hardcover Want to Read shelf and
-OverDrive's public catalog. Nothing can place a hold, borrow or change
-either account.
+It reads your Hardcover Want to Read shelf and OverDrive's public catalog,
+and, once you link Libby (below), your loans and holds. One tool changes
+anything, `confirm_library_action`, and only by carrying out a plan the
+user has seen and said yes to. Without `LIBBY_IDENTITY_TOKEN` the connector
+stays read-only. Nothing ever writes to Hardcover.
 
 | Tool | |
 |---|---|
 | `check_want_to_read` | Reads your Want to Read shelf (newest first) and checks each book as an ebook and audiobook. Returns `available_now`, `short_wait` (soonest first), `long_wait`, `not_owned` and `errors`, each book with copies, holds, OverDrive's wait estimate and a link to the title page. `offset`/`limit` page through big shelves. |
 | `check_book` | One title (plus author and/or ISBN) at the library. |
 | `get_want_to_read` | Just the shelf, no library lookups. |
+| `get_libby_account` | Your loans (with due dates) and holds (place in line, wait, ready to borrow), each with its `title_id`. |
+| `plan_library_action` | `borrow`, `hold`, `return` or `cancel_hold` one title. Checks it against your account and the library's copy, changes nothing, and returns a summary plus a signed plan. |
+| `confirm_library_action` | Carries out exactly one plan. The only tool that changes anything. |
 
-All three take `library` (default `LIBRARY_KEY`, else `dclibrary`),
+The first three take `library` (default `LIBRARY_KEY`, else `dclibrary`),
 `formats` (`ebook`, `audiobook`), `short_wait_days` (default 21) and
 `languages` (default `["en"]`).
 
@@ -113,7 +118,68 @@ otherwise the book is `not_owned` and the near-misses are listed under
 `not_matched` with the reason. The local app's availability route uses the
 same matcher. "Available" goes by OverDrive's `isAvailable` (or a Lucky Day
 copy), not `estimatedWaitDays`, which OverDrive fills in even for titles on
-the shelf.
+the shelf. Subtitles are ignored unless both sides have a specific one and
+they disagree, so *Abarat: Absolute Midnight* no longer matches *Abarat:
+The First Book of Hours*.
+
+### Borrow and hold
+
+Same two steps as Courtside's lineup moves. `plan_library_action` takes an
+action and the format's `title_id` (each format in `check_want_to_read` and
+`check_book` results carries one; the audiobook and ebook are different
+titles), or the title's overdrive.com link. It refuses what would fail:
+borrowing with no free copy (it says to plan a hold), holding a title that's
+free now, a second hold, a return or cancel for something you don't have,
+or going over the card's loan or hold limit. Otherwise it returns a summary
+like *Borrow the audiobook of "Magic for Liars" by Sarah Gailey from DC
+Public Library for 21 days.* and a plan string. Claude shows the summary,
+and only after a yes calls `confirm_library_action` with the plan.
+
+Plans are stateless: the action as JSON, HMAC-signed with a key derived
+from `BOOKS_MCP_API_KEY`, good for 15 minutes. An edited, foreign or
+expired plan is refused before anything is sent to Libby.
+
+The loan period is the card's preferred one for that kind of title, else
+its longest. When the only free copies are Lucky Day copies, the borrow is
+a Lucky Day loan and the summary says so (short, no renewals). Renewals
+aren't supported.
+
+Calls (`server/src/libby/account.ts`), as made by
+[libby-calibre-plugin](https://github.com/ping/libby-calibre-plugin) and
+[odmpy](https://github.com/ping/odmpy), all on
+`sentry-read.svc.overdrive.com`: `GET /chip/sync`, `POST`/`DELETE
+/card/{cardId}/loan/{titleId}` (borrow/return) and `POST`/`DELETE
+/card/{cardId}/hold/{titleId}` (hold/cancel).
+
+**Link Libby, once.** On your own computer, from `server/`:
+
+```powershell
+py scripts\libby_setup.py
+```
+
+It makes a new Libby device for the connector, shows an 8-digit code, and
+waits while you enter it on your phone in Libby under Menu > Copy To Another
+Device. Then it lists your linked cards and prints a token (and on Windows
+puts it on the clipboard). Set that as `LIBBY_IDENTITY_TOKEN` in the Vercel
+project and redeploy. Older Libby versions show the code on the phone
+instead; then run it with `--enter-code` and type the code in. To test a
+token later: set `LIBBY_IDENTITY_TOKEN` in your shell and run
+`py scripts\libby_setup.py --check`. The script uses only Python's
+standard library and saves nothing.
+
+Risks to know about:
+
+- The token is a working sign-in to your Libby account. Anyone who has it
+  can borrow, return and place holds on your cards. It lives only in
+  Vercel's environment; don't put it in the repo or the connector URL.
+- This is Libby's unofficial API. OverDrive can change it or refuse it, and
+  using it is at your own risk.
+- One community client reports that since late 2024 a copied-device sign-in
+  may not be allowed to do everything. If `get_libby_account` works but a
+  borrow comes back HTTP 403, that's likely why, and the fix is in Libby's
+  API, not this code.
+- If every Libby call starts failing with HTTP 401, the sign-in was dropped:
+  run the setup script again and replace the token.
 
 ### Deploy and connect
 
@@ -127,6 +193,8 @@ the shelf.
    - `BOOKS_MCP_API_KEY`: a long random string (command in
      `server/.env.example`). Without it the endpoint refuses everything.
    - `LIBRARY_KEY` (optional): defaults to `dclibrary`.
+   - `LIBBY_IDENTITY_TOKEN` (optional): turns on loans, holds, borrow and
+     hold; see "Borrow and hold" above.
 3. **Connect Claude.** Add a custom connector with URL
    `https://<deployment>/api/mcp` and the header
    `Authorization: Bearer <BOOKS_MCP_API_KEY>`. If the connector form only
@@ -209,8 +277,10 @@ sitting on the server. Two things worth knowing before using it:
   [hardcoverapp/hardcover-docs](https://github.com/hardcoverapp/hardcover-docs)
   as of this writing and may need updates if their schema shifts.
 - The Libby/OverDrive client is reverse-engineered and unofficial. The
-  account-linking flow (`chip`, `chip/clone/code`, `chip/sync`) is
-  cross-checked against multiple open-source reference clients. The
+  account-linking flow (`chip`, `chip/clone/code`, `chip/sync`) and the
+  loan and hold calls are cross-checked against multiple open-source
+  reference clients, but none of the account calls has been run against a
+  real account from this code yet. The
   catalog **search** endpoint (`libraries/{key}/media?query=...`) is the
   least-verified part -- its query parameters aren't documented anywhere
   public, so treat `server/src/libby/client.ts`'s `searchMedia()` as the
@@ -227,10 +297,12 @@ sitting on the server. Two things worth knowing before using it:
 ```
 book-tracker/
 ├── server/                  # Express + better-sqlite3 API
+│   ├── scripts/             # libby_setup.py: link the connector to Libby, once
 │   └── src/
 │       ├── db/              # schema.sql, connection, query helpers
 │       ├── hardcover/       # GraphQL client + local sync
-│       ├── libby/           # unofficial OverDrive client, matching, availability
+│       ├── libby/           # unofficial OverDrive client, matching, availability,
+│       │                    #   account.ts (loans/holds) and actions.ts (plan -> confirm)
 │       ├── mcp/             # MCP tools + JSON-RPC (served by api/mcp.ts)
 │       ├── tbr/             # check a whole to-read list and group it
 │       ├── routes/          # REST endpoints

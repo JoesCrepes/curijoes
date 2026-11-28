@@ -8,9 +8,10 @@
  * isn't. So a hit only counts when it is provably the same book:
  *
  *   1. an ISBN on the hit matches one of the book's known ISBNs, or
- *   2. its title matches (ignoring subtitles, punctuation and leading
- *      articles), an author matches by surname, and its language is one we
- *      accept.
+ *   2. its title matches (ignoring punctuation, leading articles and
+ *      subtitles, unless both sides have real subtitles that disagree, as in
+ *      "Abarat: Absolute Midnight" vs "Abarat: The First Book of Hours"), an
+ *      author matches by surname, and its language is one we accept.
  *
  * Anything else is "not owned", with the rejected hits listed so a human can
  * see why (e.g. "Spanish edition only").
@@ -59,6 +60,31 @@ export function normalizeText(value: string): string {
 export function titleKey(title: string): string {
   const main = title.split(/[:(\[]| - /)[0] ?? title
   return normalizeText(main).replace(ARTICLES, '')
+}
+
+// Subtitles that say what kind of book it is, not which book.
+const GENERIC_SUBTITLE = /^(a |an |the )?(novel|novella|memoir|thriller|mystery|romance|story|stories|novel in stories|short stories|collection|poems|essays|true story|biography)\b|\b(edition|unabridged|abridged|anniversary|reissue|book club)\b/
+const STOP = new Set(['the', 'a', 'an', 'of', 'and', 'in', 'on', 'to', 'for', 'with', 'from', 'book', 'novel', 'one', 'two', 'three'])
+
+/** The subtitle: the item's own field, else what follows the first colon. Empty when none. */
+export function subtitleKey(title: string, subtitle?: string): string {
+  const raw = subtitle ?? (title.includes(':') ? title.slice(title.indexOf(':') + 1) : '')
+  return normalizeText(raw)
+}
+
+/**
+ * False only when both subtitles name something specific and share little,
+ * which means two books in one series rather than two editions of one book.
+ */
+export function subtitlesAgree(a: string, b: string): boolean {
+  if (!a || !b || a === b) return true
+  if (GENERIC_SUBTITLE.test(a) || GENERIC_SUBTITLE.test(b)) return true
+  const words = (s: string) => new Set(s.split(' ').filter((w) => w.length > 1 && !STOP.has(w)))
+  const wa = words(a)
+  const wb = words(b)
+  if (wa.size === 0 || wb.size === 0) return true
+  const shared = [...wa].filter((w) => wb.has(w)).length
+  return shared / Math.min(wa.size, wb.size) >= 0.5
 }
 
 /** Last word of a name, normalized ("Andy Weir" -> "weir"; "Weir, Andy" -> "weir"). */
@@ -119,6 +145,7 @@ function itemAuthors(item: ThunderMediaItem): string[] {
 function titlesMatch(book: BookQuery, item: ThunderMediaItem): boolean {
   const wanted = titleKey(book.title)
   if (!wanted) return false
+  if (!subtitlesAgree(subtitleKey(book.title), subtitleKey(item.title, item.subtitle))) return false
   const got = titleKey(item.title)
   if (got === wanted) return true
   // "Title: Subtitle" on one side and "Title" on the other already compare

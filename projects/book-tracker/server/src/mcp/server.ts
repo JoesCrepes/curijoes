@@ -7,15 +7,19 @@
  * fits Vercel functions. Methods: initialize, ping, tools/list, tools/call.
  * Notifications get no reply (the HTTP layer answers 202).
  *
- * Every tool only reads: Hardcover (your Want to Read shelf) and OverDrive's
- * public catalog (availability). Nothing here can place a hold, borrow or
- * change either account.
+ * Reading tools: Hardcover (your Want to Read shelf), OverDrive's public
+ * catalog (availability) and your Libby loans and holds. The one tool that
+ * changes anything is confirm_library_action, and it only carries out a plan
+ * from plan_library_action (borrow, hold, return, cancel a hold) that the
+ * user has seen and said yes to. See libby/actions.ts.
  *
  * Transport-free on purpose: api/mcp.ts does HTTP and auth, tests call
  * handle() directly.
  */
 import { getWantToRead, HardcoverError, type WantToReadBook } from '../hardcover/client.js'
-import { LibbyError } from '../libby/client.js'
+import { libbyAccount, pickCard, SETUP_HINT, type Account } from '../libby/account.js'
+import { accountSummary, ACTIONS, confirmAction, planAction, PlanRefused, type ActionDeps, type ActionKind } from '../libby/actions.js'
+import { getLibraryMedia, LibbyError } from '../libby/client.js'
 import type { BookFormat } from '../libby/formats.js'
 import { checkBook, checkTbr, type TbrBook } from '../tbr/check.js'
 
@@ -25,20 +29,44 @@ export const INSTRUCTIONS =
   "Tools for one reader's to-read list and their public library on Libby (OverDrive). " +
   'check_want_to_read is the main tool: it reads their Hardcover Want to Read shelf and sorts it into ' +
   'available_now, short_wait, long_wait, not_owned and errors, for ebooks and audiobooks. check_book looks up ' +
-  'one title. Everything is read-only: nothing here places holds or borrows. Call a book available only when ' +
+  'one title. get_libby_account lists their loans and holds. To borrow, place a hold, return a loan or cancel a ' +
+  "hold: call plan_library_action with the format's title_id, show the user the plan's summary, and call " +
+  'confirm_library_action with that plan only after they say yes. Never confirm without a yes, and never ' +
+  'change a plan. Plans expire after 15 minutes. Call a book available only when ' +
   "its status is 'available'; wait_days is OverDrive's estimate and moves daily. A not_owned book may list " +
   'not_matched records (e.g. a translation) that were deliberately not counted as the same book. Availability ' +
-  "comes from OverDrive's unofficial catalog API, so if lookups start failing, say so rather than guessing."
+  "and account actions use OverDrive's unofficial APIs, so if calls start failing, say so rather than guessing."
 
 export interface Deps {
   getWantToRead: (opts: { max?: number }) => Promise<WantToReadBook[]>
   checkTbr: typeof checkTbr
   checkBook: typeof checkBook
   defaultLibrary: string
+  /** Libby account and plan signing; missing pieces fail the call with a setup hint. */
+  libby?: ActionDeps
 }
 
 export function defaultDeps(env: Record<string, string | undefined> = process.env): Deps {
-  return { getWantToRead, checkTbr, checkBook, defaultLibrary: env.LIBRARY_KEY || 'dclibrary' }
+  return {
+    getWantToRead,
+    checkTbr,
+    checkBook,
+    defaultLibrary: env.LIBRARY_KEY || 'dclibrary',
+    libby: {
+      account: (): Account => {
+        const token = env.LIBBY_IDENTITY_TOKEN?.trim()
+        if (!token) throw new ToolInputError(`Libby isn't linked on the server yet. ${SETUP_HINT}`)
+        return libbyAccount(token)
+      },
+      getMedia: getLibraryMedia,
+      planSecret: () => {
+        const key = env.BOOKS_MCP_API_KEY
+        if (!key) throw new ToolInputError('BOOKS_MCP_API_KEY is not set, so plans cannot be signed.')
+        return key
+      },
+      now: () => Date.now(),
+    },
+  }
 }
 
 // ---- tools -----------------------------------------------------------------
@@ -137,6 +165,46 @@ async function checkOneBook(deps: Deps, args: Args) {
   )
 }
 
+function libbyDeps(deps: Deps): ActionDeps {
+  if (!deps.libby) throw new ToolInputError(`Libby isn't set up on this server. ${SETUP_HINT}`)
+  return deps.libby
+}
+
+async function libbyAccountTool(deps: Deps, args: Args) {
+  const library = libraryArg(args.library, deps)
+  const synced = await libbyDeps(deps).account().sync()
+  return accountSummary(synced, pickCard(synced.cards, library), library)
+}
+
+function actionArg(v: unknown): ActionKind {
+  if (typeof v !== 'string' || !(ACTIONS as readonly string[]).includes(v)) {
+    throw new ToolInputError(`action must be one of ${ACTIONS.join(', ')}`)
+  }
+  return v as ActionKind
+}
+
+function titleIdArg(v: unknown): string {
+  const raw = typeof v === 'number' ? String(v) : strArg(v, 'title_id')
+  if (!raw) throw new ToolInputError('title_id is required')
+  // Accept the title link too: https://{library}.overdrive.com/media/{id}
+  const fromUrl = /overdrive\.com\/media\/(\d+)/.exec(raw)?.[1]
+  return fromUrl ?? raw
+}
+
+async function planLibraryAction(deps: Deps, args: Args) {
+  return planAction(libbyDeps(deps), {
+    action: actionArg(args.action),
+    titleId: titleIdArg(args.title_id),
+    libraryKey: libraryArg(args.library, deps),
+  })
+}
+
+async function confirmLibraryAction(deps: Deps, args: Args) {
+  const plan = strArg(args.plan, 'plan')
+  if (!plan) throw new ToolInputError('plan is required')
+  return confirmAction(libbyDeps(deps), plan)
+}
+
 const FORMATS = {
   type: 'array',
   items: { type: 'string', enum: ['ebook', 'audiobook'] },
@@ -161,6 +229,8 @@ const LANGUAGES = {
 
 interface Tool {
   fn: (deps: Deps, args: Args) => Promise<unknown>
+  /** Only confirm_library_action changes anything. */
+  writes?: boolean
   spec: { title: string; description: string; inputSchema: { type: 'object'; properties: Record<string, unknown>; required?: string[] } }
 }
 
@@ -220,13 +290,63 @@ export const TOOLS: Record<string, Tool> = {
       },
     },
   },
+  get_libby_account: {
+    fn: libbyAccountTool,
+    spec: {
+      title: 'My Libby loans and holds',
+      description:
+        "The user's current loans (with due dates) and holds (place in line, wait, and whether it's ready to " +
+        'borrow) on their library card in Libby, each with its title_id.',
+      inputSchema: { type: 'object', properties: { library: LIBRARY } },
+    },
+  },
+  plan_library_action: {
+    fn: planLibraryAction,
+    spec: {
+      title: 'Plan a borrow, hold, return or hold cancel',
+      description:
+        "Checks the action against the user's Libby account and the library's copy, changes nothing, and returns a " +
+        "summary to show the user and a signed plan. borrow and hold take a title_id from check_want_to_read or " +
+        'check_book (per format: the audiobook and ebook have different ids); return and cancel_hold take one from ' +
+        'get_libby_account. Refuses what would fail, e.g. borrowing a title with no free copy (plan a hold) or ' +
+        'holding one that is free now (plan a borrow). Show the summary and wait for a yes before ' +
+        'confirm_library_action.',
+      inputSchema: {
+        type: 'object',
+        required: ['action', 'title_id'],
+        properties: {
+          action: { type: 'string', enum: [...ACTIONS] },
+          title_id: { type: 'string', description: 'OverDrive title number, e.g. "4300829", or the title link.' },
+          library: LIBRARY,
+        },
+      },
+    },
+  },
+  confirm_library_action: {
+    fn: confirmLibraryAction,
+    writes: true,
+    spec: {
+      title: 'Carry out a planned library action',
+      description:
+        'Does exactly what one plan from plan_library_action says: borrows, places a hold, returns or cancels a ' +
+        'hold in Libby. Call it only after the user has seen that plan\'s summary and said yes. Plans expire after ' +
+        '15 minutes and are refused if changed.',
+      inputSchema: {
+        type: 'object',
+        required: ['plan'],
+        properties: { plan: { type: 'string', description: 'The plan string from plan_library_action, unchanged.' } },
+      },
+    },
+  },
 }
 
 function toolList() {
-  return Object.entries(TOOLS).map(([name, { spec }]) => ({
+  return Object.entries(TOOLS).map(([name, { spec, writes }]) => ({
     name,
     ...spec,
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    annotations: writes
+      ? { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true }
+      : { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   }))
 }
 
@@ -259,8 +379,9 @@ async function callTool(deps: Deps, params: Json): Promise<Json> {
     return { content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result }
   } catch (err) {
     // Tool failures go back to the model as results it can read and act on.
-    if (err instanceof ToolInputError || err instanceof HardcoverError || err instanceof LibbyError) {
-      const detail = err instanceof HardcoverError && err.details ? ` (${JSON.stringify(err.details).slice(0, 300)})` : ''
+    if (err instanceof ToolInputError || err instanceof PlanRefused || err instanceof HardcoverError || err instanceof LibbyError) {
+      const details = err instanceof HardcoverError || err instanceof LibbyError ? err.details : undefined
+      const detail = details ? ` (${JSON.stringify(details).slice(0, 300)})` : ''
       return { content: [{ type: 'text', text: `${err.message}${detail}` }], isError: true }
     }
     throw err
@@ -286,7 +407,7 @@ export async function handle(msg: unknown, deps: Deps): Promise<Json | null> {
         result = {
           protocolVersion: PROTOCOL_VERSIONS.includes(asked as (typeof PROTOCOL_VERSIONS)[number]) ? asked : PROTOCOL_VERSIONS[0],
           capabilities: { tools: { listChanged: false } },
-          serverInfo: { name: 'book-tracker', title: 'Book tracker: TBR at the library', version: '0.1.0' },
+          serverInfo: { name: 'book-tracker', title: 'Book tracker: TBR at the library', version: '0.2.0' },
           instructions: INSTRUCTIONS,
         }
         break

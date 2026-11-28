@@ -6,8 +6,8 @@
  * library partners. This talks to the same undocumented endpoints the Libby
  * app itself uses, the way community tools do (ping/odmpy, ping/libby-
  * calibre-plugin, notmarek/libbydl). It never touches DRM/download
- * fulfillment -- only account linking and read-only catalog/availability
- * lookups, using your own library card credentials.
+ * fulfillment. Account actions (loans and holds) live in account.ts and
+ * use the identity token from a one-time "Copy to another device" link.
  *
  * Auth flow ("clone" a device, same as Libby's own Settings ->
  * "Copy to another device" feature):
@@ -28,6 +28,7 @@
 const SENTRY_BASE = 'https://sentry-read.svc.overdrive.com'
 const THUNDER_BASE = 'https://thunder.api.overdrive.com/v2'
 const THUNDER_TIMEOUT_MS = 10_000
+const SENTRY_TIMEOUT_MS = 20_000
 
 const USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 11_1) AppleWebKit/537.36 (KHTML, like Gecko) Libby/BookTracker'
 
@@ -42,7 +43,7 @@ export class LibbyError extends Error {
   }
 }
 
-async function sentryFetch<T>(path: string, opts: { method?: string; token?: string; body?: unknown } = {}): Promise<T> {
+export async function sentryFetch<T>(path: string, opts: { method?: string; token?: string; body?: unknown } = {}): Promise<T> {
   const headers: Record<string, string> = {
     accept: 'application/json',
     'user-agent': USER_AGENT,
@@ -54,6 +55,7 @@ async function sentryFetch<T>(path: string, opts: { method?: string; token?: str
     method: opts.method ?? 'GET',
     headers,
     body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    signal: AbortSignal.timeout(SENTRY_TIMEOUT_MS),
   })
   const json = await parseJsonResponse(res, `${opts.method ?? 'GET'} ${path}`)
   if (!res.ok) {
@@ -199,10 +201,37 @@ export interface ThunderAvailability {
   availableCopies?: number
   holdsCount?: number
   estimatedWaitDays?: number | null
+  luckyDayAvailableCopies?: number
   formats?: ThunderFormat[]
 }
 
 /** Confirmed endpoint (see odmpy's OverDriveClient.library_media_availability). */
 export async function getAvailability(libraryKey: string, titleId: string): Promise<ThunderAvailability> {
   return thunderFetch<ThunderAvailability>(`/libraries/${libraryKey}/media/${titleId}/availability`)
+}
+
+/**
+ * One title in one library's catalog, by its OverDrive id (the number in
+ * https://{library}.overdrive.com/media/{id}). Confirmed endpoint, see
+ * odmpy's OverDriveClient.library_media. Availability is filled in from the
+ * availability endpoint when the record doesn't carry it.
+ */
+export async function getLibraryMedia(libraryKey: string, titleId: string): Promise<ThunderMediaItem> {
+  const item = await thunderFetch<ThunderMediaItem>(
+    `/libraries/${encodeURIComponent(libraryKey)}/media/${encodeURIComponent(titleId)}`,
+  )
+  if (item.availableCopies === undefined || item.isAvailable === undefined) {
+    const a = await getAvailability(libraryKey, titleId)
+    return {
+      ...item,
+      isOwned: item.isOwned ?? a.isOwned,
+      isAvailable: item.isAvailable ?? a.isAvailable,
+      ownedCopies: item.ownedCopies ?? a.ownedCopies,
+      availableCopies: item.availableCopies ?? a.availableCopies,
+      holdsCount: item.holdsCount ?? a.holdsCount,
+      estimatedWaitDays: item.estimatedWaitDays ?? a.estimatedWaitDays,
+      luckyDayAvailableCopies: item.luckyDayAvailableCopies ?? a.luckyDayAvailableCopies,
+    }
+  }
+  return item
 }

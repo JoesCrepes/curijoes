@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { normalizeIsbn, pickMatch, surnameKey, titleKey } from '../src/libby/matching.js'
+import { normalizeIsbn, pickMatch, subtitlesAgree, surnameKey, titleKey } from '../src/libby/matching.js'
 import { hit, phmEbook, phmSpanishAudio, whalefallAudio } from './fixtures.js'
 
 // The hardcover's ISBN: not one DCPL's ebook record carries, so matches below are by title.
@@ -59,6 +59,23 @@ test('different author with the same title is rejected', () => {
   const r = pickMatch([other], { title: 'The Hunger', authors: ['Whitley Strieber'] }, 'ebook')
   assert.equal(r.item, null)
   assert.equal(r.rejected[0]?.reason, 'different author')
+})
+
+test('another book in the same series is not a match (Abarat)', () => {
+  const firstBook = hit({ id: '7', title: 'Abarat', subtitle: 'The First Book of Hours', creators: [{ name: 'Clive Barker', role: 'Author' }] })
+  const r = pickMatch([firstBook], { title: 'Abarat: Absolute Midnight', authors: ['Clive Barker'] }, 'ebook')
+  assert.equal(r.item, null)
+  assert.equal(r.rejected[0]?.reason, 'different title')
+  const same = hit({ id: '8', title: 'Abarat: Absolute Midnight', creators: [{ name: 'Clive Barker', role: 'Author' }] })
+  assert.equal(pickMatch([same], { title: 'Abarat: Absolute Midnight', authors: ['Clive Barker'] }, 'ebook').item?.id, '8')
+})
+
+test('subtitles only count when both name something specific', () => {
+  assert.equal(subtitlesAgree('', 'the first book of hours'), true)
+  assert.equal(subtitlesAgree('a novel', 'kingkiller chronicle book 1'), true)
+  assert.equal(subtitlesAgree('deluxe edition', 'the first book of hours'), true)
+  assert.equal(subtitlesAgree('the expanse book 1', 'expanse series book 1'), true)
+  assert.equal(subtitlesAgree('absolute midnight', 'the first book of hours'), false)
 })
 
 test('title keys ignore subtitles, articles, accents and punctuation', () => {

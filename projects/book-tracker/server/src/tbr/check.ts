@@ -26,6 +26,8 @@ export type Group = 'available_now' | 'short_wait' | 'long_wait' | 'not_owned' |
 
 export interface FormatStatus {
   status: 'available' | 'wait' | 'not_owned' | 'error'
+  /** OverDrive title number for this format, for plan_library_action. */
+  title_id: string | null
   wait_days: number | null
   copies: number | null
   available_copies: number | null
@@ -80,7 +82,7 @@ function formatStatus(check: FormatCheck): FormatStatus {
   const r = check.result
   if (!r) {
     return {
-      status: 'not_owned', wait_days: null, copies: null, available_copies: null, holds: null,
+      status: 'not_owned', title_id: null, wait_days: null, copies: null, available_copies: null, holds: null,
       lucky_day_copies: null, library_title: null, language: null, matched_by: null, url: null,
       ...(check.rejected.length > 0 ? { not_matched: check.rejected } : {}),
     }
@@ -88,6 +90,7 @@ function formatStatus(check: FormatCheck): FormatStatus {
   const available = r.isAvailable || (r.luckyDayAvailableCopies ?? 0) > 0
   return {
     status: available ? 'available' : 'wait',
+    title_id: r.overdriveTitleId,
     wait_days: available ? 0 : r.estimatedWaitDays,
     copies: r.ownedCopies,
     available_copies: r.availableCopies,
@@ -102,7 +105,7 @@ function formatStatus(check: FormatCheck): FormatStatus {
 
 function errorStatus(err: unknown): FormatStatus {
   return {
-    status: 'error', wait_days: null, copies: null, available_copies: null, holds: null,
+    status: 'error', title_id: null, wait_days: null, copies: null, available_copies: null, holds: null,
     lucky_day_copies: null, library_title: null, language: null, matched_by: null, url: null,
     error: err instanceof Error ? err.message : String(err),
   }

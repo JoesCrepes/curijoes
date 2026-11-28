@@ -4,7 +4,7 @@ import { checkTbr, classify, type FormatStatus } from '../src/tbr/check.js'
 import { hit, mockFetch, phmEbook, phmSpanishAudio } from './fixtures.js'
 
 const base: FormatStatus = {
-  status: 'wait', wait_days: null, copies: 1, available_copies: 0, holds: 0, lucky_day_copies: 0,
+  status: 'wait', title_id: '1', wait_days: null, copies: 1, available_copies: 0, holds: 0, lucky_day_copies: 0,
   library_title: 'X', language: 'English', matched_by: 'title_author', url: 'u',
 }
 const book = { title: 'X', authors: ['A'], isbns: [] }
