@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import type { VercelRequest } from '@vercel/node'
 import { authorized } from '../api/mcp.js'
 import { HardcoverError } from '../src/hardcover/client.js'
-import { defaultDeps, handle, handleBody, type Deps } from '../src/mcp/server.js'
+import { defaultDeps, handle, handleBody, libraryKeysFromEnv, type Deps } from '../src/mcp/server.js'
 import type { TbrReport } from '../src/tbr/check.js'
 
 const shelf = [
@@ -16,10 +16,11 @@ function deps(over: Partial<Deps> = {}): Deps & { seen: unknown[] } {
   return {
     seen,
     defaultLibrary: 'dclibrary',
+    libbyTools: true,
     getWantToRead: async () => shelf,
     checkTbr: async (books, opts) => {
       seen.push({ books, opts })
-      return { library: opts.libraryKey, books_checked: books.length, counts: {} } as unknown as TbrReport
+      return { library: opts.libraryKeys?.[0], books_checked: books.length, counts: {} } as unknown as TbrReport
     },
     checkBook: async (book, opts) => {
       seen.push({ book, opts })
@@ -83,7 +84,7 @@ test('plan_library_action then confirm_library_action borrows once', async () =>
 })
 
 test('library actions fail clearly without a Libby link or with a bad plan', async () => {
-  const noToken = (await handle(call('get_libby_account'), defaultDeps({ BOOKS_MCP_API_KEY: 'k' }))) as any
+  const noToken = (await handle(call('get_libby_account'), defaultDeps({ BOOKS_MCP_API_KEY: 'k', LIBBY_ACCOUNT_TOOLS: 'on' }))) as any
   assert.equal(noToken.result.isError, true)
   assert.match(noToken.result.content[0].text, /Libby isn't linked on the server yet\. Run scripts\/libby_setup\.py once/)
   const missing = (await handle(call('plan_library_action', { action: 'borrow', title_id: '4300829' }), deps())) as any
@@ -103,7 +104,7 @@ test('check_want_to_read passes the shelf page and options through', async () =>
   assert.deepEqual(seen.books.map((b: any) => b.title), ['The Martian'])
   assert.deepEqual(seen.opts.formats, ['audiobook'])
   assert.equal(seen.opts.shortWaitDays, 14)
-  assert.equal(seen.opts.libraryKey, 'dclibrary')
+  assert.deepEqual(seen.opts.libraryKeys, ['dclibrary'])
   assert.equal(r.result.structuredContent.shelf_size, 2)
   assert.equal(r.result.structuredContent.books_remaining, 0)
   assert.equal(JSON.parse(r.result.content[0].text).library, 'dclibrary')
@@ -114,7 +115,7 @@ test('check_book takes title, author and ISBN', async () => {
   await handle(call('check_book', { title: 'Dune', author: 'Frank Herbert', isbn: '9780441013593', library: 'arlington' }), d)
   const seen = d.seen[0] as any
   assert.deepEqual(seen.book, { title: 'Dune', authors: ['Frank Herbert'], isbns: ['9780441013593'] })
-  assert.equal(seen.opts.libraryKey, 'arlington')
+  assert.deepEqual(seen.opts.libraryKeys, ['arlington'])
 })
 
 test('bad arguments are JSON-RPC errors or readable tool errors', async () => {
@@ -153,4 +154,39 @@ test('auth: bearer header or ?key=, constant-time, closed when unset', () => {
   assert.equal(authorized(req({ authorization: 'Bearer nope' }), 's3cret'), false)
   assert.equal(authorized(req({}), 's3cret'), false)
   assert.equal(authorized(req({ authorization: 'Bearer anything' }), undefined), false)
+})
+
+test('the Libby account tools stay off unless LIBBY_ACCOUNT_TOOLS=on', async () => {
+  const d = defaultDeps({ BOOKS_MCP_API_KEY: 'k' })
+  const list = (await handle({ jsonrpc: '2.0', id: 2, method: 'tools/list' }, d)) as any
+  assert.deepEqual(list.result.tools.map((t: any) => t.name), ['check_want_to_read', 'check_book', 'get_want_to_read'])
+  assert.ok(list.result.tools.every((t: any) => t.annotations.readOnlyHint))
+  const init = (await handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }, d)) as any
+  assert.match(init.result.instructions, /Everything is read-only/)
+  assert.doesNotMatch(init.result.instructions, /plan_library_action/)
+  const refused = (await handle(call('plan_library_action', { action: 'borrow', title_id: '1' }), d)) as any
+  assert.equal(refused.error.code, -32602)
+})
+
+test('LIBRARY_KEYS sets the libraries, in order; LIBRARY_KEY still works', () => {
+  assert.deepEqual(libraryKeysFromEnv({ LIBRARY_KEYS: 'dclibrary, NYPL lapl,,evil.com/x, nypl' }), ['dclibrary', 'nypl', 'lapl'])
+  assert.deepEqual(libraryKeysFromEnv({ LIBRARY_KEY: 'denver' }), ['denver'])
+  assert.deepEqual(libraryKeysFromEnv({}), ['dclibrary'])
+  const d = defaultDeps({ LIBRARY_KEYS: 'dclibrary,nypl' })
+  assert.deepEqual(d.defaultLibraries, ['dclibrary', 'nypl'])
+  assert.equal(d.defaultLibrary, 'dclibrary')
+})
+
+test('check_want_to_read checks every library by default, in smaller pages', async () => {
+  const many = Array.from({ length: 40 }, (_, i) => ({ ...shelf[1]!, hardcoverId: 100 + i, title: `Book ${i}` }))
+  const d = deps({ defaultLibraries: ['dclibrary', 'nypl', 'lapl'], getWantToRead: async () => many })
+  const r = (await handle(call('check_want_to_read'), d)) as any
+  const seen = d.seen[0] as any
+  assert.deepEqual(seen.opts.libraryKeys, ['dclibrary', 'nypl', 'lapl'])
+  assert.equal(seen.books.length, 30)
+  assert.equal(r.result.structuredContent.books_remaining, 10)
+  await handle(call('check_book', { title: 'Dune', libraries: ['NYPL', 'lapl'] }), d)
+  assert.deepEqual((d.seen[1] as any).opts.libraryKeys, ['nypl', 'lapl'])
+  const bad = (await handle(call('check_book', { title: 'Dune', libraries: ['ok', 'evil.com'] }), d)) as any
+  assert.equal(bad.result.isError, true)
 })

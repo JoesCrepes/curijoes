@@ -1,6 +1,13 @@
 /**
  * Check a list of books (normally the Hardcover Want to Read shelf) against
- * one library and sort them by how soon each could be borrowed.
+ * one or more libraries and sort them by how soon each could be borrowed.
+ *
+ * Several libraries (one per library card): each format is looked up library
+ * by library, in the order given, and the first library that can lend it now
+ * wins; otherwise the shortest wait wins. Libraries after one that has it now
+ * aren't asked, to keep requests down. Other libraries that own it are listed
+ * under other_libraries. A library whose catalog can't be reached at the start
+ * is left out and listed in libraries_skipped, rather than failing every book.
  *
  * Grouping, per book, across the formats asked for:
  *   - available_now: some format can be borrowed now (or a Lucky Day copy is in)
@@ -13,6 +20,7 @@
  * which OverDrive fills in even for titles on the shelf.
  */
 import { checkFormat, type AvailabilityResult, type FormatCheck } from '../libby/availability.js'
+import { searchMedia } from '../libby/client.js'
 import type { BookFormat } from '../libby/formats.js'
 
 export interface TbrBook {
@@ -24,8 +32,21 @@ export interface TbrBook {
 
 export type Group = 'available_now' | 'short_wait' | 'long_wait' | 'not_owned' | 'errors'
 
+/** Another library that owns the same format, or couldn't be checked. */
+export interface OtherLibrary {
+  library: string
+  status: 'available' | 'wait' | 'error'
+  title_id: string | null
+  wait_days: number | null
+  holds: number | null
+  url: string | null
+  error?: string
+}
+
 export interface FormatStatus {
   status: 'available' | 'wait' | 'not_owned' | 'error'
+  /** The library this status is for: the one to borrow or hold from. */
+  library: string | null
   /** OverDrive title number for this format, for plan_library_action. */
   title_id: string | null
   wait_days: number | null
@@ -39,6 +60,8 @@ export interface FormatStatus {
   url: string | null
   /** For not_owned: near-miss records the matcher turned down, and why. */
   not_matched?: FormatCheck['rejected']
+  /** Checking several libraries: the others that own it (or failed), best first. */
+  other_libraries?: OtherLibrary[]
   error?: string
 }
 
@@ -50,10 +73,20 @@ export interface BookStatus {
   /** The format to borrow soonest, when the library owns any. */
   best_format: BookFormat | null
   formats: Partial<Record<BookFormat, FormatStatus>>
+  /** Libraries that couldn't be reached and weren't checked (check_book only). */
+  libraries_skipped?: SkippedLibrary[]
+}
+
+export interface SkippedLibrary {
+  library: string
+  error: string
 }
 
 export interface TbrReport {
+  /** The first library checked (kept for older callers). */
   library: string
+  libraries: string[]
+  libraries_skipped: SkippedLibrary[]
   checked_at: string
   formats: BookFormat[]
   short_wait_days: number
@@ -69,7 +102,10 @@ export interface TbrReport {
 }
 
 export interface TbrCheckOptions {
-  libraryKey: string
+  /** One library. */
+  libraryKey?: string
+  /** Several libraries, checked in this order; wins over libraryKey. */
+  libraryKeys?: string[]
   formats?: BookFormat[]
   shortWaitDays?: number
   languages?: string[]
@@ -78,11 +114,11 @@ export interface TbrCheckOptions {
   now?: () => Date
 }
 
-function formatStatus(check: FormatCheck): FormatStatus {
+function formatStatus(library: string, check: FormatCheck): FormatStatus {
   const r = check.result
   if (!r) {
     return {
-      status: 'not_owned', title_id: null, wait_days: null, copies: null, available_copies: null, holds: null,
+      status: 'not_owned', library, title_id: null, wait_days: null, copies: null, available_copies: null, holds: null,
       lucky_day_copies: null, library_title: null, language: null, matched_by: null, url: null,
       ...(check.rejected.length > 0 ? { not_matched: check.rejected } : {}),
     }
@@ -90,6 +126,7 @@ function formatStatus(check: FormatCheck): FormatStatus {
   const available = r.isAvailable || (r.luckyDayAvailableCopies ?? 0) > 0
   return {
     status: available ? 'available' : 'wait',
+    library,
     title_id: r.overdriveTitleId,
     wait_days: available ? 0 : r.estimatedWaitDays,
     copies: r.ownedCopies,
@@ -103,9 +140,9 @@ function formatStatus(check: FormatCheck): FormatStatus {
   }
 }
 
-function errorStatus(err: unknown): FormatStatus {
+function errorStatus(library: string, err: unknown): FormatStatus {
   return {
-    status: 'error', title_id: null, wait_days: null, copies: null, available_copies: null, holds: null,
+    status: 'error', library, title_id: null, wait_days: null, copies: null, available_copies: null, holds: null,
     lucky_day_copies: null, library_title: null, language: null, matched_by: null, url: null,
     error: err instanceof Error ? err.message : String(err),
   }
@@ -160,21 +197,77 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promis
   return out
 }
 
-export async function checkBook(book: TbrBook, opts: TbrCheckOptions): Promise<BookStatus> {
+function librariesOf(opts: TbrCheckOptions): string[] {
+  const keys = opts.libraryKeys?.length ? opts.libraryKeys : [opts.libraryKey ?? 'dclibrary']
+  return [...new Set(keys)]
+}
+
+/** One cheap search per library, so a wrong key or a library that's down is reported once, not per book. */
+export async function probeLibraries(keys: string[]): Promise<{ ok: string[]; skipped: SkippedLibrary[] }> {
+  if (keys.length < 2) return { ok: keys, skipped: [] } // one library: its errors show per book, as before
+  const results = await Promise.all(
+    keys.map(async (library) => {
+      try {
+        await searchMedia(library, 'the', { perPage: 1 })
+        return { library, error: null }
+      } catch (err) {
+        return { library, error: err instanceof Error ? err.message : String(err) }
+      }
+    }),
+  )
+  return {
+    ok: results.filter((r) => r.error === null).map((r) => r.library),
+    skipped: results.filter((r) => r.error !== null).map((r) => ({ library: r.library, error: r.error as string })),
+  }
+}
+
+function other(s: FormatStatus): OtherLibrary {
+  return {
+    library: s.library ?? '', status: s.status as OtherLibrary['status'], title_id: s.title_id, wait_days: s.wait_days,
+    holds: s.holds, url: s.url, ...(s.error ? { error: s.error } : {}),
+  }
+}
+
+/** One format across libraries in order: stop at the first that can lend it now, else take the shortest wait. */
+async function checkFormatAcross(book: TbrBook, format: BookFormat, libraries: string[], opts: TbrCheckOptions): Promise<FormatStatus> {
+  const seen: FormatStatus[] = []
+  for (const library of libraries) {
+    let s: FormatStatus
+    try {
+      const check = await checkFormat(library, { title: book.title, authors: book.authors, isbns: book.isbns }, format, {
+        languages: opts.languages,
+      })
+      s = formatStatus(library, check)
+    } catch (err) {
+      s = errorStatus(library, err)
+    }
+    seen.push(s)
+    if (s.status === 'available') break
+  }
+  if (seen.length === 1) return seen[0] as FormatStatus
+  const owned = seen.filter((s) => s.status === 'available' || s.status === 'wait').sort((a, b) => rank(a) - rank(b))
+  const failed = seen.filter((s) => s.status === 'error')
+  const best = owned[0] ?? failed[0] ?? (seen[0] as FormatStatus) // nobody owns it: the first library's not_owned
+  const others = [...owned.slice(1), ...failed.filter((s) => s !== best)].map(other)
+  if (best.status === 'error' && failed.length > 1) {
+    best.error = failed.map((s) => `${s.library}: ${s.error}`).join('; ')
+  }
+  return others.length ? { ...best, other_libraries: others } : best
+}
+
+async function checkBookAt(book: TbrBook, libraries: string[], opts: TbrCheckOptions): Promise<BookStatus> {
   const formats = opts.formats ?? ['ebook', 'audiobook']
   const shortWaitDays = opts.shortWaitDays ?? 21
   const statuses: Partial<Record<BookFormat, FormatStatus>> = {}
-  for (const format of formats) {
-    try {
-      const check = await checkFormat(opts.libraryKey, { title: book.title, authors: book.authors, isbns: book.isbns }, format, {
-        languages: opts.languages,
-      })
-      statuses[format] = formatStatus(check)
-    } catch (err) {
-      statuses[format] = errorStatus(err)
-    }
-  }
+  const results = await Promise.all(formats.map((f) => checkFormatAcross(book, f, libraries, opts)))
+  formats.forEach((f, i) => { statuses[f] = results[i] })
   return classify(book, statuses, shortWaitDays)
+}
+
+export async function checkBook(book: TbrBook, opts: TbrCheckOptions): Promise<BookStatus> {
+  const { ok, skipped } = await probeLibraries(librariesOf(opts))
+  const status = await checkBookAt(book, ok, opts)
+  return skipped.length ? { ...status, libraries_skipped: skipped } : status
 }
 
 export async function checkTbr(books: TbrBook[], opts: TbrCheckOptions & { limit?: number }): Promise<TbrReport> {
@@ -182,16 +275,23 @@ export async function checkTbr(books: TbrBook[], opts: TbrCheckOptions & { limit
   const shortWaitDays = opts.shortWaitDays ?? 21
   const limit = opts.limit ?? books.length
   const toCheck = books.slice(0, limit)
-  const results = await mapLimit(toCheck, opts.concurrency ?? 4, (b) => checkBook(b, { ...opts, formats, shortWaitDays }))
+  const asked = librariesOf(opts)
+  const { ok, skipped } = await probeLibraries(asked)
+  const results = ok.length
+    ? await mapLimit(toCheck, opts.concurrency ?? (ok.length > 1 ? 6 : 4), (b) =>
+        checkBookAt(b, ok, { ...opts, formats, shortWaitDays }))
+    : []
 
   const report: TbrReport = {
-    library: opts.libraryKey,
+    library: ok[0] ?? asked[0] ?? '',
+    libraries: ok,
+    libraries_skipped: skipped,
     checked_at: (opts.now ?? (() => new Date()))().toISOString(),
     formats,
     short_wait_days: shortWaitDays,
     counts: { available_now: 0, short_wait: 0, long_wait: 0, not_owned: 0, errors: 0 },
-    books_checked: toCheck.length,
-    books_skipped: books.length - toCheck.length,
+    books_checked: results.length,
+    books_skipped: books.length - results.length,
     available_now: [],
     short_wait: [],
     long_wait: [],

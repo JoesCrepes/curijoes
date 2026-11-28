@@ -90,23 +90,36 @@ sessions, hand-rolled (no SDK) in `server/src/mcp/server.ts`. It deploys
 with the Vercel POC below, as `POST /api/mcp`.
 
 It reads your Hardcover Want to Read shelf and OverDrive's public catalog,
-and, once you link Libby (below), your loans and holds. One tool changes
-anything, `confirm_library_action`, and only by carrying out a plan the
-user has seen and said yes to. Without `LIBBY_IDENTITY_TOKEN` the connector
-stays read-only. Nothing ever writes to Hardcover.
+at every library you have a card for (`LIBRARY_KEYS`). As deployed it is
+read-only. The Libby account tools below (loans, holds, borrow) are off
+unless the server sets `LIBBY_ACCOUNT_TOOLS=on`; see "Borrow and hold".
+Nothing ever writes to Hardcover.
 
 | Tool | |
 |---|---|
-| `check_want_to_read` | Reads your Want to Read shelf (newest first) and checks each book as an ebook and audiobook. Returns `available_now`, `short_wait` (soonest first), `long_wait`, `not_owned` and `errors`, each book with copies, holds, OverDrive's wait estimate and a link to the title page. `offset`/`limit` page through big shelves. |
-| `check_book` | One title (plus author and/or ISBN) at the library. |
+| `check_want_to_read` | Reads your Want to Read shelf (newest first) and checks each book as an ebook and audiobook at each of your libraries. Returns `available_now`, `short_wait` (soonest first), `long_wait`, `not_owned` and `errors`, each book with the library, copies, holds, OverDrive's wait estimate and a link to the title page. `offset`/`limit` page through big shelves. |
+| `check_book` | One title (plus author and/or ISBN) at your libraries. |
 | `get_want_to_read` | Just the shelf, no library lookups. |
-| `get_libby_account` | Your loans (with due dates) and holds (place in line, wait, ready to borrow), each with its `title_id`. |
-| `plan_library_action` | `borrow`, `hold`, `return` or `cancel_hold` one title. Checks it against your account and the library's copy, changes nothing, and returns a summary plus a signed plan. |
-| `confirm_library_action` | Carries out exactly one plan. The only tool that changes anything. |
+| `get_libby_account` (off by default) | Your loans (with due dates) and holds (place in line, wait, ready to borrow), each with its `title_id`. |
+| `plan_library_action` (off by default) | `borrow`, `hold`, `return` or `cancel_hold` one title. Checks it against your account and the library's copy, changes nothing, and returns a summary plus a signed plan. |
+| `confirm_library_action` (off by default) | Carries out exactly one plan. The only tool that changes anything. |
 
-The first three take `library` (default `LIBRARY_KEY`, else `dclibrary`),
-`formats` (`ebook`, `audiobook`), `short_wait_days` (default 21) and
-`languages` (default `["en"]`).
+`check_want_to_read` and `check_book` take `libraries` (a list of OverDrive
+library keys; default `LIBRARY_KEYS`) or `library` (one), `formats`
+(`ebook`, `audiobook`), `short_wait_days` (default 21) and `languages`
+(default `["en"]`).
+
+**Several libraries.** Set `LIBRARY_KEYS` to your libraries in the order you
+prefer them, e.g. `dclibrary,nypl,lapl`. Each format is looked up library by
+library: the first that can lend it now wins, else the one with the shortest
+wait. Each format's result says which `library` it's for, and
+`other_libraries` lists the others that own it. Libraries after one that has
+it now aren't asked. A library that can't be reached when a check starts (a
+wrong key, say) is listed in `libraries_skipped` once instead of failing
+every book. With more than one library a `check_want_to_read` page defaults
+to 30 books, to stay inside the function's time limit. The key is the one in
+your library's Libby address (`libbyapp.com/library/<key>`) or OverDrive
+site; it isn't always the overdrive.com subdomain.
 
 **Matching** (`server/src/libby/matching.ts`). OverDrive's search is fuzzy:
 "project hail mary weir" as an audiobook at DCPL returns the Spanish
@@ -123,6 +136,11 @@ they disagree, so *Abarat: Absolute Midnight* no longer matches *Abarat:
 The First Book of Hours*.
 
 ### Borrow and hold
+
+**Off by default.** These tools use Libby's private API, and OverDrive's
+notice on that API says third-party apps using it break its terms. They are
+not listed or callable unless the server sets `LIBBY_ACCOUNT_TOOLS=on` (and
+`LIBBY_IDENTITY_TOKEN`). The rest of this section describes them as built.
 
 Same two steps as Courtside's lineup moves. `plan_library_action` takes an
 action and the format's `title_id` (each format in `check_want_to_read` and
@@ -192,9 +210,11 @@ Risks to know about:
    - `HARDCOVER_API_TOKEN`: the token from step 1.
    - `BOOKS_MCP_API_KEY`: a long random string (command in
      `server/.env.example`). Without it the endpoint refuses everything.
-   - `LIBRARY_KEY` (optional): defaults to `dclibrary`.
-   - `LIBBY_IDENTITY_TOKEN` (optional): turns on loans, holds, borrow and
-     hold; see "Borrow and hold" above.
+   - `LIBRARY_KEYS` (optional): your libraries, comma-separated, in the
+     order you prefer them, e.g. `dclibrary,nypl,lapl`. Without it,
+     `LIBRARY_KEY` (one library), else `dclibrary`.
+   - `LIBBY_ACCOUNT_TOOLS` and `LIBBY_IDENTITY_TOKEN` (optional, off): see
+     "Borrow and hold" above.
 3. **Connect Claude.** Add a custom connector with URL
    `https://<deployment>/api/mcp` and the header
    `Authorization: Bearer <BOOKS_MCP_API_KEY>`. If the connector form only
@@ -215,10 +235,13 @@ curl -s https://<deployment>/api/mcp \
 - **Hardcover:** each call to `check_want_to_read` costs one request for
   your user id plus one per 100 shelf books, against 60 a minute and 5,000
   a day on the free plan. Tokens expire on the date you set.
-- **OverDrive:** one or two searches per book per format, four at a time.
-  A 100-book shelf is roughly 200 to 400 searches and should finish within
-  the function's 120-second limit (`server/vercel.json`); page with
-  `offset`/`limit` if it doesn't. The endpoint is unofficial and can change
+- **OverDrive:** one or two searches per book per format per library,
+  four at a time with one library and six with several. A 100-book shelf at
+  one library is roughly 200 to 400 searches and should finish within the
+  function's 120-second limit (`server/vercel.json`). Each extra library can
+  add as many again for books the earlier ones can't lend now, which is why
+  pages default to 30 books with several libraries; page with
+  `offset`/`limit` if a call runs out of time. The endpoint is unofficial and can change
   without notice; failures land in `errors` rather than being reported as
   not owned.
 

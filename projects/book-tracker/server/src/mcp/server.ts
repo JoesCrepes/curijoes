@@ -7,11 +7,16 @@
  * fits Vercel functions. Methods: initialize, ping, tools/list, tools/call.
  * Notifications get no reply (the HTTP layer answers 202).
  *
- * Reading tools: Hardcover (your Want to Read shelf), OverDrive's public
- * catalog (availability) and your Libby loans and holds. The one tool that
- * changes anything is confirm_library_action, and it only carries out a plan
- * from plan_library_action (borrow, hold, return, cancel a hold) that the
- * user has seen and said yes to. See libby/actions.ts.
+ * Reading tools: Hardcover (your Want to Read shelf) and OverDrive's public
+ * catalog (availability), at one library or several (LIBRARY_KEYS).
+ *
+ * The Libby account tools (loans and holds, and plan/confirm for borrow,
+ * hold, return, cancel) use Libby's private API, which OverDrive's terms
+ * don't allow third-party apps to use. They're off unless the server sets
+ * LIBBY_ACCOUNT_TOOLS=on: not listed, not callable, not in the instructions.
+ * When on, confirm_library_action only carries out a plan from
+ * plan_library_action that the user has seen and said yes to. See
+ * libby/actions.ts.
  *
  * Transport-free on purpose: api/mcp.ts does HTTP and auth, tests call
  * handle() directly.
@@ -25,25 +30,54 @@ import { checkBook, checkTbr, type TbrBook } from '../tbr/check.js'
 
 export const PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'] as const // newest first
 
-export const INSTRUCTIONS =
-  "Tools for one reader's to-read list and their public library on Libby (OverDrive). " +
+const READING_INSTRUCTIONS =
+  "Tools for one reader's to-read list and their public libraries on Libby (OverDrive). " +
   'check_want_to_read is the main tool: it reads their Hardcover Want to Read shelf and sorts it into ' +
-  'available_now, short_wait, long_wait, not_owned and errors, for ebooks and audiobooks. check_book looks up ' +
-  'one title. get_libby_account lists their loans and holds. To borrow, place a hold, return a loan or cancel a ' +
+  'available_now, short_wait, long_wait, not_owned and errors, for ebooks and audiobooks, across every library ' +
+  'they have a card for (libraries lists them; each format says which library its status is for, and ' +
+  'other_libraries lists the others that own it). check_book looks up one title. '
+
+const ACCOUNT_INSTRUCTIONS =
+  'get_libby_account lists their loans and holds. To borrow, place a hold, return a loan or cancel a ' +
   "hold: call plan_library_action with the format's title_id, show the user the plan's summary, and call " +
   'confirm_library_action with that plan only after they say yes. Never confirm without a yes, and never ' +
-  'change a plan. Plans expire after 15 minutes. Call a book available only when ' +
-  "its status is 'available'; wait_days is OverDrive's estimate and moves daily. A not_owned book may list " +
-  'not_matched records (e.g. a translation) that were deliberately not counted as the same book. Availability ' +
-  "and account actions use OverDrive's unofficial APIs, so if calls start failing, say so rather than guessing."
+  'change a plan. Plans expire after 15 minutes. '
+
+const CLOSING_INSTRUCTIONS =
+  "Call a book available only when its status is 'available'; wait_days is OverDrive's estimate and moves daily. " +
+  'A not_owned book may list not_matched records (e.g. a translation) that were deliberately not counted as the ' +
+  'same book. A library listed in libraries_skipped could not be reached and was not checked. '
+
+export function instructions(deps: Pick<Deps, 'libbyTools'>): string {
+  return deps.libbyTools
+    ? READING_INSTRUCTIONS + ACCOUNT_INSTRUCTIONS + CLOSING_INSTRUCTIONS +
+        "Availability and account actions use OverDrive's unofficial APIs, so if calls start failing, say so rather than guessing."
+    : READING_INSTRUCTIONS + 'Everything is read-only: nothing here places holds or borrows. ' + CLOSING_INSTRUCTIONS +
+        "Availability comes from OverDrive's unofficial catalog API, so if lookups start failing, say so rather than guessing."
+}
 
 export interface Deps {
   getWantToRead: (opts: { max?: number }) => Promise<WantToReadBook[]>
   checkTbr: typeof checkTbr
   checkBook: typeof checkBook
+  /** The library for the Libby account tools: the first of defaultLibraries. */
   defaultLibrary: string
+  /** Libraries the availability tools check when a call names none, in order. */
+  defaultLibraries?: string[]
+  /** List and allow the Libby account tools (LIBBY_ACCOUNT_TOOLS=on). */
+  libbyTools?: boolean
   /** Libby account and plan signing; missing pieces fail the call with a setup hint. */
   libby?: ActionDeps
+}
+
+const LIBRARY_KEY_RE = /^[a-z0-9-]{2,60}$/i
+const LIBBY_TOOLS = new Set(['get_libby_account', 'plan_library_action', 'confirm_library_action'])
+
+/** LIBRARY_KEYS ("dclibrary, nypl, lapl"), else LIBRARY_KEY, else dclibrary. Bad keys are dropped. */
+export function libraryKeysFromEnv(env: Record<string, string | undefined>): string[] {
+  const raw = env.LIBRARY_KEYS?.trim() || env.LIBRARY_KEY?.trim() || 'dclibrary'
+  const keys = [...new Set(raw.split(/[\s,]+/).filter((k) => LIBRARY_KEY_RE.test(k)).map((k) => k.toLowerCase()))]
+  return keys.length ? keys : ['dclibrary']
 }
 
 export function defaultDeps(env: Record<string, string | undefined> = process.env): Deps {
@@ -51,7 +85,9 @@ export function defaultDeps(env: Record<string, string | undefined> = process.en
     getWantToRead,
     checkTbr,
     checkBook,
-    defaultLibrary: env.LIBRARY_KEY || 'dclibrary',
+    defaultLibrary: libraryKeysFromEnv(env)[0] as string,
+    defaultLibraries: libraryKeysFromEnv(env),
+    libbyTools: env.LIBBY_ACCOUNT_TOOLS?.trim().toLowerCase() === 'on',
     libby: {
       account: (): Account => {
         const token = env.LIBBY_IDENTITY_TOKEN?.trim()
@@ -99,8 +135,21 @@ function strArg(v: unknown, name: string): string | undefined {
 
 function libraryArg(v: unknown, deps: Deps): string {
   const key = strArg(v, 'library') ?? deps.defaultLibrary
-  if (!/^[a-z0-9-]{2,60}$/i.test(key)) throw new ToolInputError('library must be an OverDrive library key, like "dclibrary"')
+  if (!LIBRARY_KEY_RE.test(key)) throw new ToolInputError('library must be an OverDrive library key, like "dclibrary"')
   return key
+}
+
+/** `libraries` (a list) or `library` (one), else the server's libraries. */
+function librariesArg(args: Args, deps: Deps): string[] {
+  if (args.libraries !== undefined) {
+    const v = args.libraries
+    if (!Array.isArray(v) || v.length === 0 || v.length > 12 || !v.every((k) => typeof k === 'string' && LIBRARY_KEY_RE.test(k.trim()))) {
+      throw new ToolInputError('libraries must be a list of 1 to 12 OverDrive library keys, like ["dclibrary", "nypl"]')
+    }
+    return [...new Set(v.map((k: string) => k.trim().toLowerCase()))]
+  }
+  if (args.library !== undefined) return [libraryArg(args.library, deps)]
+  return deps.defaultLibraries?.length ? deps.defaultLibraries : [deps.defaultLibrary]
 }
 
 function languagesArg(v: unknown): string[] | undefined {
@@ -131,12 +180,14 @@ async function wantToRead(deps: Deps, args: Args) {
 }
 
 async function checkWantToRead(deps: Deps, args: Args) {
+  const libraries = librariesArg(args, deps)
   const offset = intArg(args.offset, 'offset', 0, 499) ?? 0
-  const limit = intArg(args.limit, 'limit', 1, 200) ?? 100
+  // Every extra library multiplies the lookups; keep a page inside the function's time limit.
+  const limit = intArg(args.limit, 'limit', 1, 200) ?? (libraries.length > 1 ? 30 : 100)
   const all = await deps.getWantToRead({ max: 500 })
   const page = all.slice(offset, offset + limit)
   const report = await deps.checkTbr(page.map(toTbrBook), {
-    libraryKey: libraryArg(args.library, deps),
+    libraryKeys: libraries,
     formats: formatsArg(args.formats),
     shortWaitDays: intArg(args.short_wait_days, 'short_wait_days', 0, 365),
     languages: languagesArg(args.languages),
@@ -157,7 +208,7 @@ async function checkOneBook(deps: Deps, args: Args) {
   return deps.checkBook(
     { title, authors: author ? [author] : [], isbns: isbn ? [isbn] : [] },
     {
-      libraryKey: libraryArg(args.library, deps),
+      libraryKeys: librariesArg(args, deps),
       formats: formatsArg(args.formats),
       shortWaitDays: intArg(args.short_wait_days, 'short_wait_days', 0, 365),
       languages: languagesArg(args.languages),
@@ -212,7 +263,14 @@ const FORMATS = {
 }
 const LIBRARY = {
   type: 'string',
-  description: 'OverDrive library key (the part before .overdrive.com). Default: the server\'s LIBRARY_KEY, else "dclibrary".',
+  description: 'One OverDrive library key, e.g. "dclibrary". Default: the first of the server\'s libraries.',
+}
+const LIBRARIES = {
+  type: 'array',
+  items: { type: 'string' },
+  description:
+    'OverDrive library keys to check, in order (the first that can lend a format now wins, else the shortest wait). ' +
+    "Default: every library the server is set up with (LIBRARY_KEYS). Overrides library.",
 }
 const SHORT_WAIT = {
   type: 'integer',
@@ -242,16 +300,18 @@ export const TOOLS: Record<string, Tool> = {
       description:
         'Reads the Hardcover Want to Read shelf (newest first) and checks each book at the library as an ebook ' +
         'and audiobook. Returns the books sorted into available_now, short_wait (soonest first), long_wait, ' +
-        'not_owned and errors, with copies, holds, wait estimate and a link to each title. Large shelves: use ' +
-        'offset and limit to check in pages; books_remaining says how many are left.',
+        'not_owned and errors, with copies, holds, wait estimate, the library and a link to each title. Large ' +
+        'shelves: use offset and limit to check in pages; books_remaining says how many are left. With several ' +
+        'libraries a page defaults to 30 books.',
       inputSchema: {
         type: 'object',
         properties: {
           formats: FORMATS,
           library: LIBRARY,
+          libraries: LIBRARIES,
           short_wait_days: SHORT_WAIT,
           languages: LANGUAGES,
-          limit: { type: 'integer', minimum: 1, maximum: 200, default: 100, description: 'Books to check in this call.' },
+          limit: { type: 'integer', minimum: 1, maximum: 200, description: 'Books to check in this call. Default 100, or 30 with several libraries.' },
           offset: { type: 'integer', minimum: 0, maximum: 499, default: 0, description: 'Skip this many books (newest first).' },
         },
       },
@@ -262,7 +322,7 @@ export const TOOLS: Record<string, Tool> = {
     spec: {
       title: 'Check one book',
       description:
-        'Looks one book up at the library as an ebook and audiobook. Give the author for a reliable match, and an ' +
+        'Looks one book up at the libraries as an ebook and audiobook. Give the author for a reliable match, and an ' +
         'ISBN if you have one. A record only counts when its ISBN matches, or its title, author and language do.',
       inputSchema: {
         type: 'object',
@@ -273,6 +333,7 @@ export const TOOLS: Record<string, Tool> = {
           isbn: { type: 'string', description: 'Any ISBN-10 or ISBN-13 of the book.' },
           formats: FORMATS,
           library: LIBRARY,
+          libraries: LIBRARIES,
           short_wait_days: SHORT_WAIT,
           languages: LANGUAGES,
         },
@@ -340,8 +401,12 @@ export const TOOLS: Record<string, Tool> = {
   },
 }
 
-function toolList() {
-  return Object.entries(TOOLS).map(([name, { spec, writes }]) => ({
+function enabled(name: string, deps: Deps): boolean {
+  return !LIBBY_TOOLS.has(name) || deps.libbyTools === true
+}
+
+function toolList(deps: Deps) {
+  return Object.entries(TOOLS).filter(([name]) => enabled(name, deps)).map(([name, { spec, writes }]) => ({
     name,
     ...spec,
     annotations: writes
@@ -366,7 +431,7 @@ type Json = Record<string, unknown>
 async function callTool(deps: Deps, params: Json): Promise<Json> {
   const name = params.name
   const args = (params.arguments ?? {}) as Args
-  if (typeof name !== 'string' || !(name in TOOLS)) throw new RpcError(-32602, `unknown tool ${JSON.stringify(name)}`)
+  if (typeof name !== 'string' || !(name in TOOLS) || !enabled(name, deps)) throw new RpcError(-32602, `unknown tool ${JSON.stringify(name)}`)
   if (typeof args !== 'object' || args === null || Array.isArray(args)) throw new RpcError(-32602, 'arguments must be an object')
   const tool = TOOLS[name] as Tool
   const allowed = Object.keys(tool.spec.inputSchema.properties)
@@ -408,7 +473,7 @@ export async function handle(msg: unknown, deps: Deps): Promise<Json | null> {
           protocolVersion: PROTOCOL_VERSIONS.includes(asked as (typeof PROTOCOL_VERSIONS)[number]) ? asked : PROTOCOL_VERSIONS[0],
           capabilities: { tools: { listChanged: false } },
           serverInfo: { name: 'book-tracker', title: 'Book tracker: TBR at the library', version: '0.2.0' },
-          instructions: INSTRUCTIONS,
+          instructions: instructions(deps),
         }
         break
       }
@@ -416,7 +481,7 @@ export async function handle(msg: unknown, deps: Deps): Promise<Json | null> {
         result = {}
         break
       case 'tools/list':
-        result = { tools: toolList() }
+        result = { tools: toolList(deps) }
         break
       case 'tools/call':
         result = await callTool(deps, params)
